@@ -1,0 +1,9 @@
+{
+ "excluded": {
+  "06": "bridges are a Mosquitto feature, not part of the MQTT spec",
+  "08": "TLS/PSK listeners are out of scope for the contract",
+  "09": "auth plugins / ACL & password files / extended-auth plugins are Mosquitto-specific",
+  "10": "per-listener mount points are Mosquitto-specific",
+  "14": "dynamic-security plugin is Mosquitto-specific"
+ }
+}

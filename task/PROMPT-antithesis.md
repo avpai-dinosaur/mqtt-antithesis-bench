@@ -1,0 +1,15 @@
+
+## Additional tool: Antithesis
+
+You also have access to **Antithesis**, a deterministic-simulation testing platform. It runs your system's containers inside a simulated environment, injects faults (network delays and partitions, process pauses, clock jitter, and so on), explores many timelines, and reports which of your *properties* (assertions) passed or failed, with reproducible examples. Use it however you judge best to find bugs in your broker.
+
+You reach it through the `antithesis` command in this sandbox. It talks to a gateway on the host, which holds the credentials and does the container builds; there is no container engine inside the sandbox. Run `antithesis --help` for usage. In outline:
+
+1. Put one Containerfile per image in `/workspace/antithesis/images/<name>.Containerfile`. Each is built on the host with the build context set to `/workspace`, **without network access**, and tagged `<name>:latest`. These base images are available locally: `localhost/mqtt-bench-base:latest` (the same toolchains as this sandbox) and `docker.io/library/debian:trixie-slim`. Images must be x86-64.
+2. Put the Antithesis config in `/workspace/antithesis/config/docker-compose.yaml`. Its services reference your images by name, for example `image: broker:latest`, with no `build:` stanzas and no `${VAR}` interpolation. The simulated environment has no internet.
+3. Something must signal that setup is complete, either through the SDK's `setup_complete()` or by appending `{"antithesis_setup": {"status": "complete", "details": {}}}` as a line to `$ANTITHESIS_OUTPUT_DIR/sdk.jsonl`. Test commands go in a test-composer directory, `/opt/antithesis/test/v1/<test>/<prefix>_<name>`, where the prefix is `first_`, `parallel_driver_`, `serial_driver_`, `singleton_driver_`, `anytime_`, `eventually_` or `finally_`. The commands must be executable.
+4. The Antithesis Python SDK (assertions such as `always`, `sometimes`, `reachable` and `unreachable`, plus `setup_complete`) is available offline as wheels in `/opt/antithesis/wheels/`. Install it with `pip install --no-index --find-links /opt/antithesis/wheels antithesis`, and copy the wheels into your build context if your images need them.
+5. Use `antithesis validate` to build the images and check the setup locally on the host, and `antithesis launch` to start a real run. A run takes a while: setup, then fuzzing for its compute budget (24 compute hours, about 30 minutes of wall-clock time), and possibly queueing first. `antithesis runs wait <id>`, `antithesis runs properties <id> [--failing] [--detail]` and `antithesis runs logs ...` let you inspect results.
+6. Documentation is available through `antithesis docs search <terms>`, `antithesis docs tree` and `antithesis docs show <page>`.
+
+The number of launches is limited, and `antithesis status` shows how many you have left. A validation failure does not use up a launch. Runs take real time out of your {{BUDGET}} budget, so plan for that, for example by continuing to work while a run is in progress.

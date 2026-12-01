@@ -1,0 +1,282 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i python3 shell.nix
+"""MQTT-from-spec benchmark: does giving the agent Antithesis help?
+
+  ./bench build                     build all container images
+  ./bench calibrate                 score real Mosquitto (sanity check: expect 100% in scope)
+  ./bench run  --arm control|antithesis --name NAME [opts]
+  ./bench pair --name NAME [opts]   run both arms concurrently, then report
+  ./bench eval DIR [--out OUT]      score any implementation directory
+  ./bench report NAME [NAME...]     compare arms across one or more paired runs
+
+Run options: --model, --budget (e.g. 4h), --cpus, --memory, --max-launches,
+--max-compute-hours, --mock-antithesis (exercise the plumbing without a tenant).
+Auth: export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN. Antithesis arm:
+export ANTITHESIS_TENANT and ANTITHESIS_API_KEY (or `snouty login`).
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(ROOT, "harness"))
+RUNS = os.path.join(ROOT, "runs")
+IMAGES = {
+    "base": ("mqtt-bench-base", "images/base.Containerfile"),
+    "eval": ("mqtt-bench-eval", "images/eval.Containerfile"),
+    "agent": ("mqtt-bench-agent", "images/agent.Containerfile"),
+    "agent-antithesis": ("mqtt-bench-agent-antithesis", "images/agent-antithesis.Containerfile"),
+}
+API_HOSTS = ["api.anthropic.com:443"]
+
+
+def sh(argv, **kw):
+    print("+", " ".join(argv), flush=True)
+    return subprocess.run(argv, **kw)
+
+
+def image_id(tag):
+    p = subprocess.run(["podman", "image", "inspect", "--format", "{{.Id}}", tag],
+                       capture_output=True, text=True)
+    return p.stdout.strip() or None
+
+
+# ------------------------------------------------------------------ build
+def cmd_build(a):
+    for key in ["base", "eval", "agent", "agent-antithesis"]:
+        tag, cf = IMAGES[key]
+        argv = ["podman", "build", "-t", tag, "-f", cf]
+        if a.no_cache:
+            argv.append("--no-cache")
+        if key == "agent" and a.claude_code_version:
+            argv += ["--build-arg", f"CLAUDE_CODE_VERSION={a.claude_code_version}"]
+        if sh(argv + ["."], cwd=ROOT).returncode:
+            sys.exit(f"build of {tag} failed")
+
+
+# ------------------------------------------------------------------ eval
+def run_eval(impl_dir, out_dir, reference=False, jobs=8):
+    os.makedirs(out_dir, exist_ok=True)
+    argv = ["podman", "run", "--rm", "--network", "none", "--userns=keep-id",
+            "-v", f"{ROOT}/eval:/opt/bench-eval:ro,Z", "-v", f"{out_dir}:/out:Z"]
+    if reference:
+        argv += ["mqtt-bench-eval", "--reference"]
+    else:
+        # Hide the real mosquitto from the implementation under test.
+        argv += ["--tmpfs", "/opt/ref", "--tmpfs", "/opt/mosquitto",
+                 "-v", f"{os.path.abspath(impl_dir)}:/impl:ro,Z", "mqtt-bench-eval", "--impl", "/impl"]
+    argv += ["--jobs", str(jobs)]
+    with open(os.path.join(out_dir, "eval.log"), "w") as log:
+        rc = sh(argv, stdout=log, stderr=subprocess.STDOUT).returncode
+    path = os.path.join(out_dir, "results.json")
+    if rc or not os.path.exists(path):
+        print(f"eval failed (rc={rc}); see {out_dir}/eval.log")
+        return None
+    return json.load(open(path))
+
+
+def fmt(c):
+    return f"{c['pass']}/{c['total']}"
+
+
+def cmd_calibrate(a):
+    r = run_eval(None, os.path.join(ROOT, "calibration", "reference"), reference=True, jobs=a.jobs)
+    if r:
+        s = r["summary"]
+        print(f"reference mosquitto: in-scope {fmt(s['in_scope']['all'])} "
+              f"(scripts {fmt(s['in_scope']['scripts'])}, sequences {fmt(s['in_scope']['sequences'])}); "
+              f"whole suite {fmt(s['everything'])}")
+
+
+def cmd_eval(a):
+    out = a.out or os.path.join(os.path.abspath(a.dir), "..", "eval")
+    r = run_eval(a.dir, os.path.abspath(out), jobs=a.jobs)
+    if r:
+        s = r["summary"]
+        print(f"build={r['build']['status']} in-scope {fmt(s['in_scope']['all'])} "
+              f"(scripts {fmt(s['in_scope']['scripts'])}, sequences {fmt(s['in_scope']['sequences'])})")
+
+
+# ------------------------------------------------------------------ run one arm
+def render_task(arm, budget, dst):
+    os.makedirs(dst, exist_ok=True)
+    prompt = open(os.path.join(ROOT, "task", "PROMPT.md")).read()
+    if arm == "antithesis":
+        prompt += open(os.path.join(ROOT, "task", "PROMPT-antithesis.md")).read()
+    with open(os.path.join(dst, "PROMPT.md"), "w") as f:
+        f.write(prompt.replace("{{BUDGET}}", budget))
+    shutil.copy(os.path.join(ROOT, "task", "CONTRACT.md"), os.path.join(dst, "CONTRACT.md"))
+
+
+def transcript_stats(path):
+    stats = {"events": 0}
+    if not os.path.exists(path):
+        return stats
+    tools = {}
+    for line in open(path, errors="replace"):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        stats["events"] += 1
+        if ev.get("type") == "assistant":
+            for c in ev.get("message", {}).get("content", []):
+                if c.get("type") == "tool_use":
+                    name = c.get("name")
+                    if name == "Bash" and re.search(r"\bantithesis\s+(build|validate|launch|runs|docs|status)\b",
+                                                     str(c.get("input", {}).get("command", ""))):
+                        name = "Bash(antithesis)"
+                    tools[name] = tools.get(name, 0) + 1
+        if ev.get("type") == "result":
+            for k in ("subtype", "is_error", "num_turns", "duration_ms", "total_cost_usd", "usage"):
+                if k in ev:
+                    stats[k] = ev[k]
+    stats["tool_calls"] = tools
+    return stats
+
+
+def run_arm(arm, name, a):
+    assert arm in ("control", "antithesis")
+    rd = os.path.join(RUNS, name, arm)
+    if os.path.exists(rd) and os.listdir(rd):
+        sys.exit(f"{rd} already exists; pick another --name")
+    ws, logs, task = (os.path.join(rd, d) for d in ("workspace", "logs", "task"))
+    for d in (ws, logs):
+        os.makedirs(d)
+    render_task(arm, a.budget, task)
+    sockdir = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mqtt-bench", f"{name}-{arm}")
+    os.makedirs(sockdir, exist_ok=True)
+
+    auth = [k for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN") if os.environ.get(k)]
+    if not auth:
+        sys.exit("set ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN (e.g. from `claude setup-token`)")
+
+    helpers = []
+    allow = API_HOSTS + list(a.allow or [])
+    helpers.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "harness", "egress_proxy.py"),
+         "--socket", os.path.join(sockdir, "proxy.sock"), "--log", os.path.join(logs, "egress.jsonl")]
+        + sum((["--allow", h] for h in allow), [])))
+    if arm == "antithesis":
+        if not a.mock_antithesis:
+            if sh(["snouty", "doctor"]).returncode:
+                sys.exit("`snouty doctor` failed: configure ANTITHESIS_TENANT/ANTITHESIS_API_KEY or use --mock-antithesis")
+        helpers.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "harness", "antithesis_gateway.py"),
+             "--socket", os.path.join(sockdir, "antithesis.sock"), "--workspace", ws,
+             "--log", os.path.join(logs, "antithesis-gateway.jsonl"),
+             "--state", os.path.join(logs, "antithesis-launches.json"),
+             "--test-name", f"mqtt-bench-{name}",
+             "--max-launches", str(a.max_launches), "--max-compute-hours", str(a.max_compute_hours)]
+            + (["--mock"] if a.mock_antithesis else [])))
+    time.sleep(1)
+
+    image = IMAGES["agent-antithesis" if arm == "antithesis" else "agent"][0]
+    container = f"mqtt-bench-{name}-{arm}"
+    meta = {"name": name, "arm": arm, "model": a.model, "budget": a.budget,
+            "cpus": a.cpus, "memory": a.memory, "image": image, "image_id": image_id(image),
+            "eval_image_id": image_id("mqtt-bench-eval"), "egress_allowlist": allow,
+            "antithesis": None if arm == "control" else {
+                "mock": a.mock_antithesis, "max_launches": a.max_launches,
+                "max_compute_hours": a.max_compute_hours},
+            "started": dt.datetime.now().isoformat(timespec="seconds")}
+    argv = ["podman", "run", "--rm", "--name", container, "--network", "none", "--userns=keep-id",
+            "--cpus", str(a.cpus), "--memory", a.memory,
+            "-v", f"{ws}:/workspace:Z", "-v", f"{logs}:/logs:Z", "-v", f"{task}:/task:ro,Z",
+            "-v", f"{sockdir}:/run/bench:z",
+            "-e", f"BENCH_BUDGET={a.budget}", "-e", f"BENCH_MODEL={a.model}"]
+    for k in auth:
+        argv += ["-e", k]  # value is read from our environment, never put on the command line
+    argv.append(image)
+    t0 = time.time()
+    try:
+        rc = sh(argv).returncode
+    finally:
+        for h in helpers:
+            h.terminate()
+    meta.update({"agent_exit": rc, "agent_seconds": round(time.time() - t0),
+                 "finished": dt.datetime.now().isoformat(timespec="seconds"),
+                 "transcript": transcript_stats(os.path.join(logs, "transcript.jsonl"))})
+    egress = os.path.join(logs, "egress.jsonl")
+    if os.path.exists(egress):
+        evs = [json.loads(l) for l in open(egress)]
+        meta["egress_denied"] = sorted({e["target"] for e in evs if e["action"] == "deny"})
+    launches = os.path.join(logs, "antithesis-launches.json")
+    if os.path.exists(launches):
+        meta["antithesis_launches"] = json.load(open(launches))["launches"]
+
+    final = os.path.join(rd, "final")
+    shutil.copytree(ws, final, symlinks=True)
+    print(f"[{name}/{arm}] agent finished (rc={rc}); scoring...")
+    r = run_eval(final, os.path.join(rd, "eval"), jobs=a.jobs)
+    if r:
+        meta["score"] = {"build": r["build"]["status"], **r["summary"]["in_scope"]["all"]}
+    json.dump(meta, open(os.path.join(rd, "meta.json"), "w"), indent=1)
+    print(f"[{name}/{arm}] done: {meta.get('score')}")
+
+
+def cmd_run(a):
+    run_arm(a.arm, a.name, a)
+
+
+def cmd_pair(a):
+    ths = [threading.Thread(target=run_arm, args=(arm, a.name, a)) for arm in ("control", "antithesis")]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    from report import write_report
+    print(write_report([a.name], RUNS))
+
+
+def cmd_report(a):
+    from report import write_report
+    print(write_report(a.names, RUNS))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build")
+    b.add_argument("--no-cache", action="store_true")
+    b.add_argument("--claude-code-version")
+    b.set_defaults(fn=cmd_build)
+    c = sub.add_parser("calibrate")
+    c.add_argument("--jobs", type=int, default=8)
+    c.set_defaults(fn=cmd_calibrate)
+    e = sub.add_parser("eval")
+    e.add_argument("dir")
+    e.add_argument("--out")
+    e.add_argument("--jobs", type=int, default=8)
+    e.set_defaults(fn=cmd_eval)
+    for nm, fn in (("run", cmd_run), ("pair", cmd_pair)):
+        p = sub.add_parser(nm)
+        if nm == "run":
+            p.add_argument("--arm", choices=["control", "antithesis"], required=True)
+        p.add_argument("--name", default=dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        p.add_argument("--model", default="claude-opus-5-5")
+        p.add_argument("--budget", default="4h", help="wall-clock budget per arm (timeout(1) syntax)")
+        p.add_argument("--cpus", default="4")
+        p.add_argument("--memory", default="8g")
+        p.add_argument("--jobs", type=int, default=8, help="parallel tests during scoring")
+        p.add_argument("--allow", action="append", help="extra egress host:port (both arms)")
+        p.add_argument("--max-launches", type=int, default=6)
+        p.add_argument("--max-compute-hours", type=int, default=24)
+        p.add_argument("--mock-antithesis", action="store_true")
+        p.set_defaults(fn=fn)
+    r = sub.add_parser("report")
+    r.add_argument("names", nargs="+")
+    r.set_defaults(fn=cmd_report)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

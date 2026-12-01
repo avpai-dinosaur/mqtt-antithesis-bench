@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Sandbox-side client for the benchmark's Antithesis gateway.
+
+  antithesis build                       build antithesis/images/*.Containerfile (on the host)
+  antithesis validate                    build + `snouty validate antithesis/config`
+  antithesis launch [--description TEXT] [--max-compute-hours N] [--fault-tolerance F] [--skip-validate]
+  antithesis runs <subcommand> <run_id> [snouty options...]
+                                         e.g. runs wait <id>; runs properties --failing <id>;
+                                         runs properties <id> --detail; runs logs <id> <hash> [vtime]
+  antithesis docs search|tree|show ...   Antithesis documentation
+  antithesis status                      launches so far and remaining budget
+"""
+import http.client, json, socket, sys
+
+SOCK = "/run/bench/antithesis.sock"
+
+class UnixConn(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("gateway", timeout=None)
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(SOCK)
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return 0
+    body = json.dumps({"cmd": sys.argv[1], "args": sys.argv[2:]})
+    c = UnixConn()
+    c.request("POST", "/", body, {"Content-Type": "application/json"})
+    r = json.loads(c.getresponse().read())
+    sys.stdout.write(r["output"] + ("" if r["output"].endswith("\n") else "\n"))
+    return r["rc"]
+
+sys.exit(main())
